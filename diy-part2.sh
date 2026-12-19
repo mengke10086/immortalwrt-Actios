@@ -9,7 +9,6 @@
 # 修改默认IP地址
 #sed -i 's/192.168.1.1/192.168.100.1/g' package/base-files/files/bin/config_generate
 
-
 # 修改默认主题为 argon（路径不存在时跳过，不中断编译）
 sed -i 's/luci-theme-bootstrap/luci-theme-argon/g' feeds/luci/collections/luci/Makefile 2>/dev/null || true
 
@@ -20,10 +19,30 @@ sed -i 's/luci-theme-bootstrap/luci-theme-argon/g' feeds/luci/collections/luci/M
 #  grep -q 'CONFIG_IP_MULTIPLE_TABLES' "$cfg" || echo 'CONFIG_IP_MULTIPLE_TABLES=y' >> "$cfg"
 #done
 
-
 # 临时添加的插件
 # git clone https://github.com/lkiuyu/luci-app-cpu-perf package/luci-app-cpu-perf
 # git clone https://github.com/lkiuyu/luci-app-cpu-status package/luci-app-cpu-status
 # git clone https://github.com/gSpotx2f/luci-app-cpu-status-mini package/luci-app-cpu-status-mini
 # git clone https://github.com/lkiuyu/luci-app-temp-status package/luci-app-temp-status
 # git clone https://github.com/lkiuyu/DbusSmsForwardCPlus package/DbusSmsForwardCPlus
+
+# ===== 修复 glib2-gobject 缺 libffi.so.8 依赖（打包阶段报错）=====
+# diy-part2 在 feeds update/install 之后执行，此时 feeds/.../glib2/Makefile 已存在
+GLIB2_MK="feeds/packages/libs/glib2/Makefile"
+if [ -f "$GLIB2_MK" ]; then
+    # 在 Package/glib2-gobject 段内，把 DEPENDS:=+glib2 改成 +glib2 +libffi
+    # 兼容已有 +libffi 的情况，避免重复添加（幂等）
+    if grep -q 'define Package/glib2-gobject' "$GLIB2_MK"; then
+        sed -i '/define Package\/glib2-gobject/,/endef/ {
+            /DEPENDS:=+glib2/ {
+                /+libffi/! s/DEPENDS:=+glib2/DEPENDS:=+glib2 +libffi/
+            }
+        }' "$GLIB2_MK"
+        echo "diy-part2: glib2-gobject 已补 +libffi 依赖"
+    else
+        echo "diy-part2: 警告 未找到 Package/glib2-gobject 段，请检查 glib2 Makefile"
+    fi
+else
+    echo "diy-part2: 警告 $GLIB2_MK 不存在，跳过 libffi 依赖修复"
+fi
+# ================================================================
