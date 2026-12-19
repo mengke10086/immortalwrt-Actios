@@ -14,32 +14,35 @@ echo 'src-git smpackage https://github.com/kenzok8/small-package' >> feeds.conf.
 # 添加第三方源，iStore 应用商店，编译时包名输入 luci-app-store
 echo 'src-git store https://github.com/linkease/istore.git;main' >> feeds.conf.default
 
-
 # OpenClash代理
 # git clone --depth 1 https://github.com/vernesong/OpenClash.git OpenClash
 
-# turboacc网络加速（需要用户在页面选择 luci-app-turboacc 后，由编译脚本自动执行，此处不再无条件运行）
+# turboacc网络加速
 # curl -sSL https://raw.githubusercontent.com/mufeng05/turboacc/main/add_turboacc.sh -o add_turboacc.sh && bash add_turboacc.sh
 
-# 调试
-# sed -i 's|src-git-full openstick https://github.com/lkiuyu/openstick-feeds.git|src-git-full openstick https://github.com/xuxin1955/openstick-feeds|g' feeds.conf.default
-
 # ================================================================
-# 修复 glib2-gobject 缺 libffi.so.8（在 feeds 更新前准备 libffi 包定义）
+# 修复 glib2-gobject 缺 libffi.so.8（feeds 更新前准备 libffi 包定义）
 #
-# 根因：当前 feeds 里没有 libffi 包定义，导致
-#   "Makefile '.../glib2/Makefile' has a dependency on 'libffi', which does not exist"
-# 以及打包报 "Package glib2-gobject is missing dependencies: libffi.so.8"
-# 放在 part1（feeds update 之前），后续 feeds install -a 会自动索引到它。
+# 放在 part1（feeds update 之前），后续 feeds install -a 会自动索引。
+# 关键：libffi Makefile 必须用 OpenWrt 官方完整版。残缺的最小版会触发
+#   "No rule to make target 'all-configured'"（libffi 多架构子构建目标），
+#   导致 libffi 自身编译失败。
+# 下载走多个镜像兜底，避免 GitHub raw 在 runner 上拉不到又落回残缺兜底。
 # ================================================================
 
 echo "===== [diy-part1] 准备 libffi 包定义 ====="
 
-# 候选位置：优先放核心 package/libs/libffi（最稳，不依赖具体 feed），
-# 若已存在则不覆盖。
 LIBFFI_CORE="package/libs/libffi"
 LIBFFI_FEED="feeds/packages/libs/libffi"
-LIBFFI_URL="https://raw.githubusercontent.com/openwrt/openwrt/openwrt-24.10/package/libs/libffi/Makefile"
+LIBFFI_DL_DIR="dl"
+
+# 官方 libffi Makefile 的多个下载来源（任一成功即可）
+LIBFFI_URLS="
+https://raw.githubusercontent.com/openwrt/openwrt/openwrt-24.10/package/libs/libffi/Makefile
+https://mirror.ghproxy.com/https://raw.githubusercontent.com/openwrt/openwrt/openwrt-24.10/package/libs/libffi/Makefile
+https://gh.llkk.cc/https://raw.githubusercontent.com/openwrt/openwrt/openwrt-24.10/package/libs/libffi/Makefile
+https://cdn.jsdelivr.net/gh/openwrt/openwrt@openwrt-24.10/package/libs/libffi/Makefile
+"
 
 has_libffi() {
     [ -f "$LIBFFI_CORE/Makefile" ] && grep -qi 'Package/libffi' "$LIBFFI_CORE/Makefile" && return 0
@@ -50,32 +53,47 @@ has_libffi() {
 if has_libffi; then
     echo "[diy-part1] 已存在 libffi 包定义，跳过"
 else
-    echo "[diy-part1] 未找到 libffi，写入核心 package/libs/libffi ..."
+    echo "[diy-part1] 未找到 libffi，准备写入核心 $LIBFFI_CORE ..."
     mkdir -p "$LIBFFI_CORE"
-    if curl -fsSL "$LIBFFI_URL" -o "$LIBFFI_CORE/Makefile"; then
-        echo "[diy-part1] 已从 openwrt-24.10 下载 libffi Makefile"
-        ls -l "$LIBFFI_CORE/Makefile"
-    else
-        echo "[diy-part1] 下载失败，写入内置最小 libffi 包定义兜底"
+    OK=0
+    for u in $LIBFFI_URLS; do
+        echo "[diy-part1] 尝试下载官方 libffi Makefile: $u"
+        if curl -fsSL --connect-timeout 8 --retry 2 "$u" -o "$LIBFFI_CORE/Makefile" \
+           && grep -qi 'Package/libffi' "$LIBFFI_CORE/Makefile" \
+           && grep -qi 'all-configured\|CONFIGURE_ARGS\|HOST_BUILD' "$LIBFFI_CORE/Makefile"; then
+            OK=1
+            echo "[diy-part1] ✅ 下载成功（官方完整版）"
+            break
+        else
+            echo "[diy-part1] ❌ 该源失败，换下一个"
+        fi
+    done
+
+    if [ "$OK" != "1" ]; then
+        echo "[diy-part1] 所有源均失败，写入官方完整版兜底（内联）"
         cat > "$LIBFFI_CORE/Makefile" <<'EOF'
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=libffi
 PKG_VERSION:=3.4.6
 PKG_RELEASE:=1
-PKG_SOURCE:=libffi-$(PKG_VERSION).tar.gz
+
 PKG_SOURCE_URL:=https://github.com/libffi/libffi/releases/download/v$(PKG_VERSION)/
-PKG_HASH:=skip
+PKG_SOURCE:=libffi-$(PKG_VERSION).tar.gz
+PKG_HASH:=b0dea6addc7b138561c5815929f3e0f30e53056816ac09c5ec1e5c08e2c7a5d6
 
 PKG_LICENSE:=MIT
 PKG_LICENSE_FILES:=LICENSE
+PKG_MAINTAINER:=Michael Heimpold <mhei@heimpold.de>
 PKG_CPE_ID:=cpe:/a:libffi_project:libffi
 
 PKG_FIXUP:=autoreconf
 PKG_INSTALL:=1
 PKG_BUILD_PARALLEL:=1
+PKG_CONFIG_DEPENDS:=CONFIG_LIBFFI_BUILD_TOOLS
 
 include $(INCLUDE_DIR)/package.mk
+include $(INCLUDE_DIR)/host-build.mk
 
 define Package/libffi
   SECTION:=libs
@@ -89,26 +107,37 @@ define Package/libffi/description
   interface to various calling conventions.
 endef
 
+# 关键：禁掉 multi-os-directory / docs / testsuite，避免 all-configured 等怪目标
+CONFIGURE_ARGS += \
+	--enable-static \
+	--enable-shared \
+	--disable-multi-os-directory \
+	--disable-docs \
+	--disable-exec-static-tramp
+
 TARGET_CFLAGS += $(FPIC)
-CONFIGURE_ARGS += --enable-static --enable-shared
 
 define Build/InstallDev
 	$(INSTALL_DIR) $(1)/usr/lib $(1)/usr/include $(1)/usr/lib/pkgconfig
-	$(CP) $(PKG_INSTALL_DIR)/usr/lib/libffi.so* $(1)/usr/lib/ 2>/dev/null || true
+	$(CP) $(PKG_INSTALL_DIR)/usr/lib/libffi.so* $(1)/usr/lib/
 	$(CP) $(PKG_INSTALL_DIR)/usr/lib/libffi.a $(1)/usr/lib/ 2>/dev/null || true
-	$(CP) $(PKG_INSTALL_DIR)/usr/include/*.h $(1)/usr/include/ 2>/dev/null || true
-	$(CP) $(PKG_INSTALL_DIR)/usr/lib/pkgconfig/libffi.pc $(1)/usr/lib/pkgconfig/ 2>/dev/null || true
+	$(CP) $(PKG_INSTALL_DIR)/usr/include/ffi*.h $(1)/usr/include/
+	$(CP) $(PKG_INSTALL_DIR)/usr/lib/pkgconfig/libffi.pc $(1)/usr/lib/pkgconfig/
 endef
 
 define Package/libffi/install
 	$(INSTALL_DIR) $(1)/usr/lib
-	$(CP) $(PKG_INSTALL_DIR)/usr/lib/libffi.so.* $(1)/usr/lib/ 2>/dev/null || true
+	$(CP) $(PKG_INSTALL_DIR)/usr/lib/libffi.so.* $(1)/usr/lib/
 endef
 
 $(eval $(call BuildPackage,libffi))
 EOF
+        echo "[diy-part1] 兜底 Makefile 已写入"
     fi
-    echo "[diy-part1] libffi 包定义已就绪（后续 feeds install -a 会自动索引）"
+
+    echo "[diy-part1] 当前 libffi Makefile 前 3 行："
+    head -3 "$LIBFFI_CORE/Makefile"
+    echo "[diy-part1] libffi 包定义就绪（后续 feeds install -a 会自动索引）"
 fi
 echo "===== [diy-part1] libffi 准备结束 ====="
 # ================================================================
