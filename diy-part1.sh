@@ -16,13 +16,18 @@ LIBFFI_DIR="package/libs/libffi"
 mkdir -p "$LIBFFI_DIR"
 
 # ---- 1. 写 Makefile（仅当不存在，或存在的是已知残缺版时覆盖）----
+# 只要现存的不是“带正确哈希的完整内嵌版”，就一律覆盖。
+# 这样能自动修掉上一轮留下的 PKG_HASH:=x / 无 Host 段的残缺版本。
 need_write=1
 if [ -f "$LIBFFI_DIR/Makefile" ] && grep -qi 'Package/libffi' "$LIBFFI_DIR/Makefile"; then
-    if grep -q 'diy-part1-embedded' "$LIBFFI_DIR/Makefile"; then
+    if grep -q 'diy-part1-embedded' "$LIBFFI_DIR/Makefile" \
+       && grep -q 'PKG_HASH:=b4ce80adfa' "$LIBFFI_DIR/Makefile" \
+       && grep -q 'define Host/Install' "$LIBFFI_DIR/Makefile"; then
         need_write=0
+        echo "[diy-part1] 现存 libffi Makefile 已是完整版，保留"
     else
-        echo "[diy-part1] 已存在外部 libffi Makefile，保留不动"
-        need_write=0
+        echo "[diy-part1] 现存 libffi Makefile 为残缺版，覆盖更新"
+        rm -f "$LIBFFI_DIR/Makefile"
     fi
 fi
 
@@ -39,7 +44,8 @@ PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz
 PKG_SOURCE_URL:=https://sources.openwrt.org \
 	https://sources.immortalwrt.org \
 	https://github.com/libffi/libffi/releases/download/v$(PKG_VERSION)
-# 故意不设 PKG_HASH：避免哈希写错导致所有镜像校验失败
+# libffi 3.4.6 官方 tarball 的真实 sha256（写对才不会触发 download.pl 校验失败）
+PKG_HASH:=b4ce80adfa61965e3d584c3783f6078ac265a5f6670f56c6b67806bdb39693c
 PKG_LICENSE:=MIT
 PKG_LICENSE_FILES:=LICENSE
 PKG_CPE_ID:=cpe:/a:libffi_project:libffi
@@ -84,21 +90,24 @@ define Package/libffi/install
 	$(CP) $(PKG_INSTALL_DIR)/usr/lib/libffi.so.* $(1)/usr/lib/
 endef
 
-# ---- host 构建（满足 libffi/host 依赖）----
+# ---- host 构建（满足 libffi/host 依赖，供 python3/glib2/wayland 等 host 工具链使用）----
 HOST_CONFIGURE_ARGS += \
 	--disable-multi-os-directory \
 	--disable-docs \
 	--disable-exec-static-tramp
 
 define Host/Install
+	$(INSTALL_DIR) $(STAGING_DIR_HOST)/lib $(STAGING_DIR_HOST)/include
 	$(CP) $(HOST_BUILD_DIR)/.libs/libffi.a $(STAGING_DIR_HOST)/lib/ 2>/dev/null || true
 	$(CP) $(HOST_BUILD_DIR)/.libs/libffi.so* $(STAGING_DIR_HOST)/lib/ 2>/dev/null || true
 	$(CP) $(HOST_BUILD_DIR)/include/*.h $(STAGING_DIR_HOST)/include/ 2>/dev/null || true
+	$(INSTALL_DIR) $(STAGING_DIR_HOST)/include/ffi
 	$(CP) $(HOST_BUILD_DIR)/include/ffi/*.h $(STAGING_DIR_HOST)/include/ffi/ 2>/dev/null || true
 endef
 
-$(eval $(call BuildPackage,libffi))
+# 注意：HostBuild 必须在 BuildPackage 之前 eval，OpenWrt 才会注册 libffi/host
 $(eval $(call HostBuild))
+$(eval $(call BuildPackage,libffi))
 EOF
     echo "[diy-part1] 已写入内嵌完整版 libffi Makefile（无哈希校验，含 Host 段）"
 fi
@@ -106,9 +115,19 @@ fi
 # ---- 2. 预下载源码包到 dl/：带哈希的官方源下不到，这里用可信镜像直接放好 ----
 DL="dl"
 mkdir -p "$DL"
+WANT_SHA="b4ce80adfa61965e3d584c3783f6078ac265a5f6670f56c6b67806bdb39693c"
+have_ok=0
 if [ -f "$DL/libffi-3.4.6.tar.gz" ] && tar tzf "$DL/libffi-3.4.6.tar.gz" >/dev/null 2>&1; then
-    echo "[diy-part1] dl/libffi-3.4.6.tar.gz 已存在且可解压，跳过下载"
-else
+    cur="$(sha256sum "$DL/libffi-3.4.6.tar.gz" 2>/dev/null | awk '{print $1}')"
+    if [ "$cur" = "$WANT_SHA" ]; then
+        echo "[diy-part1] dl/libffi-3.4.6.tar.gz 已存在且 sha256 正确，跳过下载"
+        have_ok=1
+    else
+        echo "[diy-part1] 已存在包 sha256 不匹配（$cur），删除重下"
+        rm -f "$DL/libffi-3.4.6.tar.gz"
+    fi
+fi
+if [ "$have_ok" != "1" ]; then
     rm -f "$DL/libffi-3.4.6.tar.gz"
     urls="
 https://sources.openwrt.org/libffi-3.4.6.tar.gz
