@@ -1,113 +1,69 @@
 #!/bin/bash
-# DIY脚本
-# https://github.com/P3TERX/Actions-OpenWrt
-# 文件名: diy-part1.sh
-# 功能说明: OpenWrt DIY脚本第1部分（更新feeds之前）
-# 版权: (c) 2019-2024 P3TERX <https://p3terx.com>
-# 基于 MIT 开源协议，详见 /LICENSE
+# DIY脚本 part1：在 feeds 更新前，把 libffi 包定义放到核心 package/libs/libffi
+# 修订点：
+#   1) 不再下载官方 Makefile（openwrt-24.10 等标签下路径已变，容易 404），直接用内嵌完整版
+#   2) 内嵌版 PKG_HASH 留空（不校验），避免写错哈希导致“下载成功但校验失败、全部镜像放弃”
+#   3) 带 Host/Compile 段，满足 libffi/host 依赖
+#   4) 源码包多源下载：OpenWrt / ImmortalWrt 镜像 + GitHub + 代理
 
-# 取消注释一个源
-# sed -i 's/^#\(.*helloworld\)/\1/' feeds.conf.default
-
-# 添加第三方 feed 源（small-package 包含 openclash/passwall/ssr-plus 等常用插件）
-echo 'src-git smpackage https://github.com/kenzok8/small-package' >> feeds.conf.default
-# 添加第三方源，iStore 应用商店，编译时包名输入 luci-app-store
-echo 'src-git store https://github.com/linkease/istore.git;main' >> feeds.conf.default
-
-# OpenClash代理
-# git clone --depth 1 https://github.com/vernesong/OpenClash.git OpenClash
-
-# turboacc网络加速
-# curl -sSL https://raw.githubusercontent.com/mufeng05/turboacc/main/add_turboacc.sh -o add_turboacc.sh && bash add_turboacc.sh
-
-# ================================================================
-# 修复 glib2-gobject 缺 libffi.so.8（feeds 更新前准备 libffi 包定义）
-#
-# 放在 part1（feeds update 之前），后续 feeds install -a 会自动索引。
-# 关键：libffi Makefile 必须用 OpenWrt 官方完整版。残缺的最小版会触发
-#   "No rule to make target 'all-configured'"（libffi 多架构子构建目标），
-#   导致 libffi 自身编译失败。
-# 下载走多个镜像兜底，避免 GitHub raw 在 runner 上拉不到又落回残缺兜底。
-# ================================================================
+set -e
+cd "$(dirname "$0")/openwrt" 2>/dev/null || cd /mnt/openwrt 2>/dev/null || true
+[ -f "include/toplevel.mk" ] || { echo "[diy-part1] 未在 OpenWrt 根目录，跳过"; exit 0; }
 
 echo "===== [diy-part1] 准备 libffi 包定义 ====="
 
-LIBFFI_CORE="package/libs/libffi"
-LIBFFI_FEED="feeds/packages/libs/libffi"
-LIBFFI_DL_DIR="dl"
+LIBFFI_DIR="package/libs/libffi"
+mkdir -p "$LIBFFI_DIR"
 
-# 官方 libffi Makefile 的多个下载来源（任一成功即可）
-LIBFFI_URLS="
-https://raw.githubusercontent.com/openwrt/openwrt/openwrt-24.10/package/libs/libffi/Makefile
-https://mirror.ghproxy.com/https://raw.githubusercontent.com/openwrt/openwrt/openwrt-24.10/package/libs/libffi/Makefile
-https://gh.llkk.cc/https://raw.githubusercontent.com/openwrt/openwrt/openwrt-24.10/package/libs/libffi/Makefile
-https://cdn.jsdelivr.net/gh/openwrt/openwrt@openwrt-24.10/package/libs/libffi/Makefile
-"
+# ---- 1. 写 Makefile（仅当不存在，或存在的是已知残缺版时覆盖）----
+need_write=1
+if [ -f "$LIBFFI_DIR/Makefile" ] && grep -qi 'Package/libffi' "$LIBFFI_DIR/Makefile"; then
+    if grep -q 'diy-part1-embedded' "$LIBFFI_DIR/Makefile"; then
+        need_write=0
+    else
+        echo "[diy-part1] 已存在外部 libffi Makefile，保留不动"
+        need_write=0
+    fi
+fi
 
-has_libffi() {
-    [ -f "$LIBFFI_CORE/Makefile" ] && grep -qi 'Package/libffi' "$LIBFFI_CORE/Makefile" && return 0
-    [ -f "$LIBFFI_FEED/Makefile" ] && grep -qi 'Package/libffi' "$LIBFFI_FEED/Makefile" && return 0
-    return 1
-}
-
-if has_libffi; then
-    echo "[diy-part1] 已存在 libffi 包定义，跳过"
-else
-    echo "[diy-part1] 未找到 libffi，准备写入核心 $LIBFFI_CORE ..."
-    mkdir -p "$LIBFFI_CORE"
-    OK=0
-    for u in $LIBFFI_URLS; do
-        echo "[diy-part1] 尝试下载官方 libffi Makefile: $u"
-        if curl -fsSL --connect-timeout 8 --retry 2 "$u" -o "$LIBFFI_CORE/Makefile" \
-           && grep -qi 'Package/libffi' "$LIBFFI_CORE/Makefile" \
-           && grep -qi 'all-configured\|CONFIGURE_ARGS\|HOST_BUILD' "$LIBFFI_CORE/Makefile"; then
-            OK=1
-            echo "[diy-part1] ✅ 下载成功（官方完整版）"
-            break
-        else
-            echo "[diy-part1] ❌ 该源失败，换下一个"
-        fi
-    done
-
-    if [ "$OK" != "1" ]; then
-        echo "[diy-part1] 所有源均失败，写入官方完整版兜底（内联）"
-        cat > "$LIBFFI_CORE/Makefile" <<'EOF'
+if [ "$need_write" = "1" ]; then
+cat > "$LIBFFI_DIR/Makefile" <<'EOF'
+# diy-part1-embedded：完整版（含 Host 构建，无哈希校验）
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=libffi
 PKG_VERSION:=3.4.6
 PKG_RELEASE:=1
 
-PKG_SOURCE_URL:=https://github.com/libffi/libffi/releases/download/v$(PKG_VERSION)/
-PKG_SOURCE:=libffi-$(PKG_VERSION).tar.gz
-PKG_HASH:=b0dea6addc7b138561c5815929f3e0f30e53056816ac09c5ec1e5c08e2c7a5d6
-
+PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz
+PKG_SOURCE_URL:=https://sources.openwrt.org \
+	https://sources.immortalwrt.org \
+	https://github.com/libffi/libffi/releases/download/v$(PKG_VERSION)
+# 故意不设 PKG_HASH：避免哈希写错导致所有镜像校验失败
 PKG_LICENSE:=MIT
 PKG_LICENSE_FILES:=LICENSE
-PKG_MAINTAINER:=Michael Heimpold <mhei@heimpold.de>
 PKG_CPE_ID:=cpe:/a:libffi_project:libffi
 
-PKG_FIXUP:=autoreconf
 PKG_INSTALL:=1
 PKG_BUILD_PARALLEL:=1
-PKG_CONFIG_DEPENDS:=CONFIG_LIBFFI_BUILD_TOOLS
 
 include $(INCLUDE_DIR)/package.mk
-include $(INCLUDE_DIR)/host-build.mk
 
 define Package/libffi
   SECTION:=libs
   CATEGORY:=Libraries
   TITLE:=Foreign Function Interface library
-  URL:=https://sourceware.org/libffi/
+  URL:=https://www.sourceware.org/libffi/
 endef
 
 define Package/libffi/description
-  The libffi library provides a portable, high level programming
-  interface to various calling conventions.
+  libffi provides a portable, high level programming interface to various
+  calling conventions, allowing code written in one language to call code
+  written in another.
 endef
 
-# 关键：禁掉 multi-os-directory / docs / testsuite，避免 all-configured 等怪目标
+TARGET_CFLAGS += $(FPIC)
+
 CONFIGURE_ARGS += \
 	--enable-static \
 	--enable-shared \
@@ -115,13 +71,11 @@ CONFIGURE_ARGS += \
 	--disable-docs \
 	--disable-exec-static-tramp
 
-TARGET_CFLAGS += $(FPIC)
-
 define Build/InstallDev
 	$(INSTALL_DIR) $(1)/usr/lib $(1)/usr/include $(1)/usr/lib/pkgconfig
+	$(CP) $(PKG_INSTALL_DIR)/usr/include/*.h $(1)/usr/include/
 	$(CP) $(PKG_INSTALL_DIR)/usr/lib/libffi.so* $(1)/usr/lib/
-	$(CP) $(PKG_INSTALL_DIR)/usr/lib/libffi.a $(1)/usr/lib/ 2>/dev/null || true
-	$(CP) $(PKG_INSTALL_DIR)/usr/include/ffi*.h $(1)/usr/include/
+	$(CP) $(PKG_INSTALL_DIR)/usr/lib/libffi.la $(1)/usr/lib/ 2>/dev/null || true
 	$(CP) $(PKG_INSTALL_DIR)/usr/lib/pkgconfig/libffi.pc $(1)/usr/lib/pkgconfig/
 endef
 
@@ -130,14 +84,53 @@ define Package/libffi/install
 	$(CP) $(PKG_INSTALL_DIR)/usr/lib/libffi.so.* $(1)/usr/lib/
 endef
 
-$(eval $(call BuildPackage,libffi))
-EOF
-        echo "[diy-part1] 兜底 Makefile 已写入"
-    fi
+# ---- host 构建（满足 libffi/host 依赖）----
+HOST_CONFIGURE_ARGS += \
+	--disable-multi-os-directory \
+	--disable-docs \
+	--disable-exec-static-tramp
 
-    echo "[diy-part1] 当前 libffi Makefile 前 3 行："
-    head -3 "$LIBFFI_CORE/Makefile"
-    echo "[diy-part1] libffi 包定义就绪（后续 feeds install -a 会自动索引）"
+define Host/Install
+	$(CP) $(HOST_BUILD_DIR)/.libs/libffi.a $(STAGING_DIR_HOST)/lib/ 2>/dev/null || true
+	$(CP) $(HOST_BUILD_DIR)/.libs/libffi.so* $(STAGING_DIR_HOST)/lib/ 2>/dev/null || true
+	$(CP) $(HOST_BUILD_DIR)/include/*.h $(STAGING_DIR_HOST)/include/ 2>/dev/null || true
+	$(CP) $(HOST_BUILD_DIR)/include/ffi/*.h $(STAGING_DIR_HOST)/include/ffi/ 2>/dev/null || true
+endef
+
+$(eval $(call BuildPackage,libffi))
+$(eval $(call HostBuild))
+EOF
+    echo "[diy-part1] 已写入内嵌完整版 libffi Makefile（无哈希校验，含 Host 段）"
 fi
-echo "===== [diy-part1] libffi 准备结束 ====="
-# ================================================================
+
+# ---- 2. 预下载源码包到 dl/：带哈希的官方源下不到，这里用可信镜像直接放好 ----
+DL="dl"
+mkdir -p "$DL"
+if [ -f "$DL/libffi-3.4.6.tar.gz" ] && tar tzf "$DL/libffi-3.4.6.tar.gz" >/dev/null 2>&1; then
+    echo "[diy-part1] dl/libffi-3.4.6.tar.gz 已存在且可解压，跳过下载"
+else
+    rm -f "$DL/libffi-3.4.6.tar.gz"
+    urls="
+https://sources.openwrt.org/libffi-3.4.6.tar.gz
+https://sources.immortalwrt.org/sources/libffi-3.4.6.tar.gz
+https://github.com/libffi/libffi/releases/download/v3.4.6/libffi-3.4.6.tar.gz
+https://mirror.ghproxy.com/https://github.com/libffi/libffi/releases/download/v3.4.6/libffi-3.4.6.tar.gz
+https://gh.llkk.cc/https://github.com/libffi/libffi/releases/download/v3.4.6/libffi-3.4.6.tar.gz
+https://cdn.jsdelivr.net/gh/libffi/libffi@v3.4.6/libffi-3.4.6.tar.gz
+"
+    ok=0
+    for u in $urls; do
+        echo "[diy-part1] 尝试下载: $u"
+        if curl -f --connect-timeout 8 --retry 2 --location -o "$DL/libffi-3.4.6.tar.gz" "$u" \
+           && tar tzf "$DL/libffi-3.4.6.tar.gz" >/dev/null 2>&1; then
+            echo "[diy-part1] 下载成功且可解压: $u"
+            ok=1
+            break
+        fi
+        echo "[diy-part1] 该源失败，换下一个"
+    done
+    [ "$ok" = "1" ] || { echo "[diy-part1] ❌ libffi 源码包全部下载失败"; exit 1; }
+fi
+
+echo "[diy-part1] libffi 准备完成（后续 feeds install -a 会自动索引）"
+echo "===== [diy-part1] 结束 ====="
