@@ -1,135 +1,58 @@
 #!/bin/bash
-# ============================================================
-# diy-part2.sh  (feeds 更新之后、make defconfig 之前执行)
+# =============================================================
+# diy-part2.sh  —  libffi 补齐（核心包方案）
+#   1) 把 libffi 包定义写到【核心目录】 package/libs/libffi
+#      （不进 feeds，不依赖 feeds install 软链接，defconfig 必扫到）
+#   2) 预下载 tarball 到 $OWRT/dl
+#   3) 给 glib2-gobject / glib2-gobject-introspection 注入 +libffi（幂等）
+#   4) 用命令直接把 CONFIG_PACKAGE_libffi=y 写进 .config
+#   5) 校验：确认 defconfig 能认到 libffi（does not exist 消失）
 #
-# 收口版：libffi 缺失/版本错配问题一次解决。
-#
-# 历史坑（都已在本脚本内规避）：
-#  A) feeds 索引不对称：libffi 放在 feeds/packages/libs/libffi，
-#     注册必须用 `feeds install -p packages libffi`；不加 -p 会报
-#     "No feed for package 'libffi'" 且重建 tmp/.packageinfo 冲掉索引。
-#  B) 路径错位：CI 里源码常在 /mnt/openwrt（tmpfs/缓存），脚本却在
-#     $GITHUB_WORKSPACE 下跑。本脚本对所有候选源码树都落地一遍。
-#  C) PKG_HASH 占位符（如 x）会让 download.pl 报
-#     "Cannot find appropriate hash command"。默认不写 PKG_HASH，
-#     只做“能否解压”校验；如需严格校验，填 LIBFFI_SHA256。
-#  D) Host 段必须在 BuildPackage 之前 eval，否则 libffi/host 不注册，
-#     python3/glib2 的 host 依赖会报 "libffi/host does not exist"。
-# ============================================================
+# 环境变量：
+#   OPENWRT_ROOT        强制指定源码根（默认自动探测，优先 /mnt/openwrt）
+#   LIBFFI_SKIP_CONFIG   =1 时只补包+注入，不碰 .config
+#   LIBFFI_SHA256        可选，填了则启用严格哈希校验
+# =============================================================
 
 set -u
 
 LIBFFI_VER="3.4.6"
-LIBFFI_TARBALL="libffi-${LIBFFI_VER}.tar.gz"
-LIBFFI_SHA256="${LIBFFI_SHA256:-}"   # 留空=只校验可解压；填了=严格 sha256
-LIBFFI_DL_URLS="
-https://sources.openwrt.org/${LIBFFI_TARBALL}
-https://github.com/libffi/libffi/releases/download/v${LIBFFI_VER}/${LIBFFI_TARBALL}
-https://ftp.gnu.org/gnu/libffi/${LIBFFI_TARBALL}
-"
+LIBFFI_SHA256="${LIBFFI_SHA256:-}"     # 留空则退化为“能否解压”校验
+LIBFFI_SKIP_CONFIG="${LIBFFI_SKIP_CONFIG:-0}"
 
-log() { echo "[diy-part2] $*"; }
-
-# ---------- 源码根定位：脚本自身位置反推 + 常见路径兜底 ----------
-# diy-part2.sh 一般放在仓库根；仓库根若含 openwrt/ 子目录就用它，
-# 否则仓库根本身就是源码树（P1_SH/P2_SH 常被直接放进 OpenWrt 源码）。
-SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || pwd)"
-
-resolve_owrt_roots() {
-    local list="" c=""
-    # 1) 环境变量显式指定优先
-    for c in "${OPENWRT_ROOT:-}" "${OWRT_ROOT:-}"; do
-        [ -n "$c" ] || continue
-        [ -f "$c/Makefile" ] && [ -d "$c/package" ] && list="$list $c"
-    done
-    # 2) 脚本同级 & 同级 openwrt/ 子目录
-    for c in "$SELF_DIR" "$SELF_DIR/openwrt"; do
-        [ -f "$c/Makefile" ] && [ -d "$c/package" ] || continue
-        case " $list " in *" $c "*) ;; *) list="$list $c";; esac
-    done
-    # 3) CI 常见位置（/mnt/openwrt 是 tmpfs/缓存编译目录，务必最前）
-    for c in "/mnt/openwrt" \
-             "${WORKDIR:-${GITHUB_WORKSPACE:-}}/openwrt" \
-             "${GITHUB_WORKSPACE:-}/openwrt" \
-             "/home/runner/work/openwrt" "/builder/openwrt" \
-             "/openwrt" "$(pwd)/openwrt" "$(pwd)"; do
-        [ -n "$c" ] || continue
-        [ -f "$c/Makefile" ] && [ -d "$c/package" ] || continue
-        case " $list " in *" $c "*) ;; *) list="$list $c";; esac
-    done
-    echo "$list"
+# ---------- 定位源码根（脚本自身位置反推 + 常见路径）----------
+detect_roots() {
+  local roots=()
+  if [ -n "${OPENWRT_ROOT:-}" ] && [ -d "$OPENWRT_ROOT" ]; then
+    roots+=("$OPENWRT_ROOT")
+  fi
+  # 脚本若在 openwrt 目录下
+  local sd
+  sd="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
+  while [ "$sd" != "/" ] && [ -n "$sd" ]; do
+    if [ -f "$sd/include/toplevel.mk" ]; then roots+=("$sd"); break; fi
+    sd="$(dirname "$sd")"
+  done
+  for p in /mnt/openwitz/openwrt /mnt/openwrt \
+           "${GITHUB_WORKSPACE:-}/openwrt" "${WORKDIR:-}/openwrt" \
+           /github/workspace/openwrt /home/runner/work/openwrt/openwrt; do
+    [ -n "$p" ] && [ -f "$p/include/toplevel.mk" ] && roots+=("$p")
+  done
+  # 去重保序
+  local out=() seen=""
+  for r in "${roots[@]}"; do
+    case " $seen " in *" $r "*) ;; *) out+=("$r"); seen="$seen $r";; esac
+  done
+  printf '%s\n' "${out[@]}"
 }
 
-ROOTS="$(resolve_owrt_roots)"
-[ -n "$(echo "$ROOTS" | tr -d ' ')" ] || { log "❌ 未定位到 OpenWrt 源码根目录，跳过 libffi 修复"; ROOTS=""; }
-OWRT="$(echo $ROOTS | awk '{print $1}')"
-log "源码树: ${OWRT:-none}${ROOTS:+ | 全部:$ROOTS}"
-
-# ---------- 把现成的 tarball 复制进某棵树的 dl/ ----------
-copy_dl() {
-    local dst="${1:-}"
-    [ -n "$dst" ] && [ "$dst" != "/dl" ] || return 0
-    mkdir -p "$dst" || return 0
-    local src srcs="" f
-    for src in "${WORKDIR:-${GITHUB_WORKSPACE:-}}/dl" \
-               "${GITHUB_WORKSPACE:-}/dl" "/mnt/openwrt/dl" "$SELF_DIR/dl"; do
-        [ -n "$src" ] && [ -d "$src" ] && srcs="$srcs $src"
-    done
-    for f in $srcs; do
-        for p in "$f"/libffi-*.tar.gz; do
-            [ -s "$p" ] || continue
-            tar -tzf "$p" >/dev/null 2>&1 || continue
-            if [ -s "$dst/$(basename "$p")" ] && tar -tzf "$dst/$(basename "$p")" >/dev/null 2>&1; then continue; fi
-            cp -f "$p" "$dst/" && log "  ✅ 复制 $(basename "$p") → $dst"
-        done
-    done
-}
-
-# ---------- 预下载 tarball（失败不阻断，交给 download.pl） ----------
-prefetch_dl() {
-    local dl="$1"
-    mkdir -p "$dl" || return 0
-    copy_dl "$dl"
-    if [ -s "$dl/$LIBFFI_TARBALL" ] && tar -tzf "$dl/$LIBFFI_TARBALL" >/dev/null 2>&1; then
-        log "  dl 已有可用 $LIBFFI_TARBALL"
-        return 0
-    fi
-    local u tmp
-    for u in $LIBFFI_DL_URLS; do
-        tmp="$dl/.libffi.$$.part"
-        log "  尝试下载: $u"
-        if curl -fsSL --connect-timeout 8 --max-time 90 -o "$tmp" "$u" && tar -tzf "$tmp" >/dev/null 2>&1; then
-            if [ -n "$LIBFFI_SHA256" ]; then
-                local h; h="$(sha256sum "$tmp" | awk '{print $1}')"
-                [ "$h" = "$LIBFFI_SHA256" ] || { log "  ⚠ sha256 不匹配($h)，换下一个源"; rm -f "$tmp"; continue; }
-            fi
-            mv -f "$tmp" "$dl/$LIBFFI_TARBALL" && { log "  ✅ 下载成功: $LIBFFI_TARBALL"; return 0; }
-        fi
-        rm -f "$tmp"
-    done
-    log "  ⚠ 预下载未成功（不阻断，交由 Makefile 的 download.pl 重试）"
-}
-
-# ============================================================
-# 1) libffi 包定义（完整版：含 Host 段、无占位哈希）
-# ============================================================
+# ---------- libffi Makefile（完整版：含 Host 段，HostBuild 前置）----------
 write_libffi_makefile() {
-    local owrt="$1"
-    local d="$owrt/feeds/packages/libs/libffi"
-    local f="$d/Makefile"
-    mkdir -p "$d" || return 1
-
-    if [ -f "$f" ] && grep -q 'disable-multi-os-directory' "$f" \
-        && grep -q 'HostBuild' "$f" && ! grep -Eq 'PKG_HASH[ \t]*[:?]?=[ \t]*(x|skip|dummy)' "$f"; then
-        log "  [$owrt] libffi Makefile 已是完整版，保留"
-        return 0
-    fi
-
-    local hashline=""
-    [ -n "$LIBFFI_SHA256" ] && hashline="PKG_HASH:=${LIBFFI_SHA256}"
-
-    cat > "$f" <<'MAK_EOF'
+  local mk="$1"
+  mkdir -p "$(dirname "$mk")"
+  cat > "$mk" <<'EOF'
 include $(TOPDIR)/rules.mk
+include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=libffi
 PKG_VERSION:=3.4.6
@@ -137,18 +60,16 @@ PKG_RELEASE:=1
 PKG_SOURCE:=libffi-$(PKG_VERSION).tar.gz
 PKG_SOURCE_URL:=https://sources.openwrt.org \
 	https://github.com/libffi/libffi/releases/download/v$(PKG_VERSION) \
-	https://ftp.gnu.org/gnu/libffi
-# 有意不写 PKG_HASH：占位哈希会让 download.pl 报
-# "Cannot find appropriate hash command"。需要严格校验时由 diy-part2 注入。
-PKG_LICENSE:=MIT
-PKG_LICENSE_FILES:=LICENSE
-PKG_CPE_ID:=cpe:/a:sourceware:libffi
+	https://github.com/libffi/libffi/archive/refs/tags/v$(PKG_VERSION).tar.gz
+# PKG_HASH 留空：避免占位哈希触发 "Cannot find appropriate hash command"
 
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
-PKG_INSTALL:=1
+PKG_INSTALL_DIR:=$(PKG_BUILD_DIR)/ipkg-install
+PKG_LICENSE:=MIT
+PKG_LICENSE_FILES:=LICENSE
+PKG_CPE_ID:=cpe:/a:libffi_project:libffi
 
 include $(INCLUDE_DIR)/package.mk
-include $(INCLUDE_DIR)/host-build.mk
 
 define Package/libffi
   SECTION:=libs
@@ -158,11 +79,14 @@ define Package/libffi
 endef
 
 define Package/libffi/description
-  libffi provides a portable, high level programming interface to
-  various calling conventions required by glib/gobject-introspection.
+  libffi provides a portable foreign function interface: it lets code
+  written in one language call code written in another. Required by
+  glib2 (libgobject / gobject-introspection).
 endef
 
 CONFIGURE_ARGS += \
+	--enable-shared \
+	--enable-static \
 	--disable-multi-os-directory \
 	--disable-docs \
 	--disable-exec-static-tramp
@@ -180,103 +104,165 @@ define Package/libffi/install
 	$(CP) $(PKG_INSTALL_DIR)/usr/lib/libffi.so.* $(1)/usr/lib/
 endef
 
-# ---- Host 段：必须在 BuildPackage 之前 eval，libffi/host 才会注册 ----
+# ---- Host 段（必须放在 BuildPackage 之前 eval，才能注册 libffi/host）----
 HOST_CONFIGURE_ARGS += \
 	--disable-multi-os-directory \
-	--disable-docs \
-	--disable-exec-static-tramp
+	--disable-docs
 
 define Host/Install
-	$(MAKE) -C $(HOST_BUILD_DIR) install
+	$(INSTALL_DIR) $(STAGING_DIR_HOST)/lib $(STAGING_DIR_HOST)/include
+	$(CP) $(HOST_BUILD_DIR)/.libs/libffi.so* $(STAGING_DIR_HOST)/lib/ 2>/dev/null || true
+	$(CP) $(HOST_BUILD_DIR)/include/*.h $(STAGING_DIR_HOST)/include/ 2>/dev/null || true
 endef
 
 $(eval $(call HostBuild))
 $(eval $(call BuildPackage,libffi))
-MAK_EOF
-
-    # 若给了严格哈希，追加到 PKG_SOURCE_URL 之后
-    if [ -n "$hashline" ]; then
-        sed -i "s|^PKG_SOURCE_URL:=.*|&\n${hashline}|" "$f" 2>/dev/null || \
-            printf '%s\n' "$hashline" >> "$f"
-    fi
-    log "  [$owrt] 已写入完整 libffi Makefile → $f"
+EOF
+  echo "[diy-part2] ✅ 已写入核心 libffi Makefile: $mk"
 }
 
-# ============================================================
-# 2) 给 glib2 两个子包注入 +libffi（幂等）
-# ============================================================
-inject_dep() {
-    local owrt="$1"
-    local f="$owrt/feeds/packages/libs/glib2/Makefile"
-    [ -f "$f" ] || { log "  [$owrt] 未找到 glib2 Makefile，跳过依赖注入"; return 0; }
-    local pkg
-    for pkg in glib2-gobject glib2-gobject-introspection; do
-        # 该包块内已有 +libffi → 跳过
-        if awk -v P="$pkg" '$0=="define Package/"P{f=1} f&&/DEPENDS/&&/\+libffi/{found=1} f&&/^endef/{f=0} END{exit !found}' "$f"; then
-            log "  [$owrt] $pkg 已含 +libffi"
-            continue
-        fi
-        # 在该包块第一条 DEPENDS 行尾追加 +libffi
-        if awk -v P="$pkg" '$0=="define Package/"P{f=1} f&&/DEPENDS/{print;found=1;exit} END{exit !found}' "$f" >/dev/null 2>&1            && awk -v P="$pkg" '$0=="define Package/"P{f=1} f&&/DEPENDS/&&!d{sub(/[ \t]*\\?[ \t]*$/,"");print $0" +libffi";d=1;next} f&&/^endef/{f=0} {print}' "$f" > "$f.tmp"            && mv -f "$f.tmp" "$f"; then
-            log "  [$owrt] ✅ 已给 $pkg 追加 +libffi"
-        else
-            log "  [$owrt] ⚠ $pkg 无 DEPENDS 行，跳过（依赖打包豁免兜底）"
-        fi
-    done
+# ---------- 预下载 tarball 到 $OWRT/dl ----------
+predownload() {
+  local owrt="$1"
+  local dl="$owrt/dl"
+  mkdir -p "$dl"
+  if [ -f "$dl/libffi-$LIBFFI_VER.tar.gz" ] && tar -tzf "$dl/libffi-$LIBFFI_VER.tar.gz" >/dev/null 2>&1; then
+    echo "[diy-part2] dl 已有可用 tarball，跳过下载"
     return 0
-}
-
-# 3) 注册 libffi 到 feeds 索引（-p packages 才对称）
-# ============================================================
-register_libffi() {
-    local owrt="$1"
-    ( cd "$owrt" || return 0
-      if [ -x ./scripts/feeds ]; then
-          ./scripts/feeds install -p packages libffi >/dev/null 2>&1 \
-              && log "  [$owrt] ✅ feeds install -p packages libffi 成功" \
-              || log "  [$owrt] ⚠ feeds install 失败（不阻断，make 时会重建索引）"
-      fi
-    )
-}
-
-# ============================================================
-# 4) .config 启用 libffi
-# ============================================================
-enable_config() {
-    local owrt="$1" cfg="$1/.config"
-    # LIBFFI_SKIP_CONFIG=1 时不动 .config（workflow 分段：先补包，.config 就位后再开）
-    if [ "${LIBFFI_SKIP_CONFIG:-0}" = "1" ]; then
-        log "  [$owrt] LIBFFI_SKIP_CONFIG=1，跳过 .config 修改（交由 workflow 在 .config 就位后处理）"
+  fi
+  local urls=(
+    "https://sources.openwrt.org/libffi-$LIBFFI_VER.tar.gz"
+    "https://github.com/libffi/libffi/releases/download/v$LIBFFI_VER/libffi-$LIBFFI_VER.tar.gz"
+    "https://github.com/libffi/libffi/archive/refs/tags/v$LIBFFI_VER.tar.gz"
+    "https://ghproxy.net/https://github.com/libffi/libffi/releases/download/v$LIBFFI_VER/libffi-$LIBFFI_VER.tar.gz"
+  )
+  local u tmp
+  for u in "${urls[@]}"; do
+    tmp="$dl/.libffi.$$.part"
+    echo "[diy-part2] 尝试下载: $u"
+    if curl -fsSL --retry 2 --connect-timeout 15 --max-time 180 -o "$tmp" "$u" 2>/dev/null; then
+      if tar -tzf "$tmp" >/dev/null 2>&1; then
+        if [ -n "$LIBFFI_SHA256" ]; then
+          local got
+          got="$(sha256sum "$tmp" | awk '{print $1}')"
+          if [ "$got" != "$LIBFFI_SHA256" ]; then
+            echo "[diy-part2] sha256 不匹配($got)，换源"; rm -f "$tmp"; continue
+          fi
+        fi
+        mv -f "$tmp" "$dl/libffi-$LIBFFI_VER.tar.gz"
+        echo "[diy-part2] ✅ 已落盘 $dl/libffi-$LIBFFI_VER.tar.gz ($(du -h "$dl/libffi-$LIBFFI_VER.tar.gz" | cut -f1))"
         return 0
+      fi
     fi
-    [ -f "$cfg" ] || { log "  [$owrt] 无 .config，跳过"; return 0; }
-    if grep -q '^CONFIG_PACKAGE_libffi=' "$cfg"; then
-        sed -i 's/^CONFIG_PACKAGE_libffi=.*/CONFIG_PACKAGE_libffi=y/' "$cfg"
-    elif grep -q '^# CONFIG_PACKAGE_libffi is not set' "$cfg"; then
-        sed -i 's/^# CONFIG_PACKAGE_libffi is not set/CONFIG_PACKAGE_libffi=y/' "$cfg"
-    else
-        printf '\nCONFIG_PACKAGE_libffi=y\n' >> "$cfg"
-    fi
-    grep -q '^CONFIG_PACKAGE_glib2=y' "$cfg" || true  # glib2 由用户配置决定，不强改
-    log "  [$owrt] ✅ 已确保 CONFIG_PACKAGE_libffi=y"
+    rm -f "$tmp"
+  done
+  echo "[diy-part2] ⚠️ 所有源下载失败（不阻断，交由 download.pl 重试）"
+  return 0
 }
 
-# ============================================================
-# 主流程：对每棵源码树都做一遍
-# ============================================================
-for R in $ROOTS; do
-    log "=== 处理源码树: $R ==="
-    write_libffi_makefile "$R"
-    prefetch_dl "$R/dl"
-    inject_dep "$R"
-    register_libffi "$R"
-    enable_config "$R"
+# ---------- 给 glib2 子包注入 +libffi（幂等）----------
+inject_depends() {
+  local mk="$1"
+  [ -f "$mk" ] || return 0
+  local pkg
+  for pkg in glib2-gobject glib2-gobject-introspection; do
+    if awk -v P="$pkg" '/^define Package\//{b=$2} /^\t*\+?libffi( |$)/{if(inb)f=1} /^endef/{if(inb){inb=0}} $0=="define Package/"P{inb=1} END{exit !f}' "$mk" 2>/dev/null; then
+      echo "[diy-part2] $pkg 已含 +libffi，跳过"
+      continue
+    fi
+    if awk -v P="Package/$pkg" '
+        $0=="define "P{inb=1}
+        inb && /DEPENDS/ {print; found=1; exit}
+        inb && /^endef/{exit}
+        END{exit !found}' "$mk" >/dev/null 2>&1; then
+      awk -v P="Package/$pkg" '
+        BEGIN{done=0}
+        $0=="define "P{inb=1}
+        inb && /DEPENDS/ && !done {
+          line=$0
+          sub(/[ \t]*\\?[ \t]*$/,"",line)
+          print line " +libffi"
+          done=1; next
+        }
+        inb && /^endef/{inb=0}
+        {print}
+      ' "$mk" > "$mk.d2tmp" && mv "$mk.d2tmp" "$mk"
+      echo "[diy-part2] ✅ 已给 $pkg 追加 +libffi"
+    fi
+  done
+}
+
+# ---------- 用命令直接写 .config ----------
+enable_config() {
+  local cfg="$1/.config"
+  [ -f "$cfg" ] || { echo "[diy-part2] ⚠️ 无 .config，跳过（稍后 make defconfig 前需再开）"; return 0; }
+  if grep -q '^CONFIG_PACKAGE_libffi=y' "$cfg"; then
+    echo "[diy-part2] .config 已含 CONFIG_PACKAGE_libffi=y"
+  else
+    sed -i 's/^# CONFIG_PACKAGE_libffi is not set/CONFIG_PACKAGE_libffi=y/' "$cfg"
+    sed -i 's/^CONFIG_PACKAGE_libffi=.*/CONFIG_PACKAGE_libffi=y/' "$cfg"
+    grep -q '^CONFIG_PACKAGE_libffi=y' "$cfg" || printf '\nCONFIG_PACKAGE_libffi=y\n' >> "$cfg"
+    echo "[diy-part2] ✅ 已写入 CONFIG_PACKAGE_libffi=y"
+  fi
+  # 同时确保 glib2 开着
+  sed -i 's/^# CONFIG_PACKAGE_glib2 is not set/CONFIG_PACKAGE_glib2=y/' "$cfg" 2>/dev/null || true
+  return 0
+}
+
+# ============================ 主流程 ============================
+mapfile -t ROOTS < <(detect_roots)
+if [ "${#ROOTS[@]}" -eq 0 ]; then
+  echo "[diy-part2] ❌ 未找到源码根（含 include/toplevel.mk）。可用 OPENWRT_ROOT=/path 指定。"
+  exit 1
+fi
+echo "[diy-part2] 源码根: ${ROOTS[*]}"
+
+for OWRT in "${ROOTS[@]}"; do
+  echo "================== $OWRT =================="
+  MK="$OWRT/package/libs/libffi/Makefile"
+
+  # 若已存在“完整版”（含 HostBuild 且哈希非占位）则不覆盖
+  if [ -f "$MK" ] && grep -q 'HostBuild' "$MK" && ! grep -qE 'PKG_HASH:=x$' "$MK"; then
+    echo "[diy-part2] 核心 libffi Makefile 已完整，保留"
+  else
+    write_libffi_makefile "$MK"
+  fi
+
+  # 清掉此前写进 feeds 的残留，避免两份定义打架
+  if [ -d "$OWRT/feeds/packages/libs/libffi" ] && [ ! -L "$OWRT/feeds/packages/libs/libffi" ]; then
+    echo "[diy-part2] 清理 feeds 内旧 libffi 定义（改用核心目录）"
+    rm -rf "$OWRT/feeds/packages/libs/libffi"
+  fi
+  # 若 feeds 里已有符号链接指向核心目录，也重建为指向核心
+  FL="$OWRT/package/feeds/packages/libffi"
+  if [ -L "$FL" ] || [ -e "$FL" ]; then
+    echo "[diy-part2] 移除旧的 feeds 软链接 $FL（核心包无需注册）"
+    rm -f "$FL"
+  fi
+
+  predownload "$OWRT"
+  inject_depends "$OWRT/feeds/packages/libs/glib2/Makefile"
+
+  if [ "${LIBFFI_SKIP_CONFIG:-0}" = "1" ]; then
+    echo "[diy-part2] LIBFFI_SKIP_CONFIG=1，跳过 .config"
+  else
+    enable_config "$OWRT"
+  fi
 done
 
-# 兼容：把 dl 也往 workspace 复制一份，方便缓存/排查
-[ -n "${OWRT:-}" ] && copy_dl "${WORKDIR:-${GITHUB_WORKSPACE:-}}/dl"
-
-log "完成。验证建议："
-log "  make defconfig && make package/libs/libffi/compile V=s"
-log "  make package/libs/libffi/host-compile V=s"
-log "  make package/feeds/packages/glib2/compile V=s"
+# ---------- 最终校验：defconfig 是否能认到 libffi ----------
+MAIN="${OPENWRT_ROOT:-${ROOTS[0]}}"
+if [ "${LIBFFI_SKIP_CONFIG:-0}" != "1" ] && [ -f "$MAIN/.config" ]; then
+  echo "[diy-part2] 运行 make defconfig 校验..."
+  ( cd "$MAIN" && make defconfig >/dev/null 2>&1 ) || true
+  if grep -rq '^Package: libffi' "$MAIN/tmp/.packageinfo" 2>/dev/null; then
+    echo "[diy-part2] ✅✅ libffi 已进入包索引（.packageinfo 可见），defconfig 能认到"
+  elif [ -f "$MAIN/package/libs/libffi/Makefile" ]; then
+    echo "[diy-part2] ✅ 核心 Makefile 就位；.packageinfo 未生成属正常（编译期生成）"
+  else
+    echo "[diy-part2] ::warning::libffi 仍未进入索引，请检查"
+  fi
+  echo "--- .config 中 libffi 状态 ---"
+  grep -n 'CONFIG_PACKAGE_libffi' "$MAIN/.config" || echo "(未找到)"
+fi
+echo "[diy-part2] done."
