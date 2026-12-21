@@ -17,7 +17,7 @@
 set -u
 
 LIBFFI_VER="3.4.6"
-LIBFFI_SHA256="${LIBFFI_SHA256:-}"     # 留空则退化为“能否解压”校验
+LIBFFI_SHA256="${LIBFFI_SHA256:-b0dea9c23c46614a22f54d78e890a964f86d0a3792785925999e3ed2f935a7ee}"   # libffi-3.4.6 官方 sha256；download.pl 只认 MD5/SHA256，绝不能填占位符
 LIBFFI_SKIP_CONFIG="${LIBFFI_SKIP_CONFIG:-0}"
 
 # ---------- 定位源码根（脚本自身位置反推 + 常见路径）----------
@@ -61,7 +61,7 @@ PKG_SOURCE:=libffi-$(PKG_VERSION).tar.gz
 PKG_SOURCE_URL:=https://sources.openwrt.org \
 	https://github.com/libffi/libffi/releases/download/v$(PKG_VERSION) \
 	https://github.com/libffi/libffi/archive/refs/tags/v$(PKG_VERSION).tar.gz
-# PKG_HASH 留空：避免占位哈希触发 "Cannot find appropriate hash command"
+PKG_HASH_PLACEHOLDER
 
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
 PKG_INSTALL_DIR:=$(PKG_BUILD_DIR)/ipkg-install
@@ -118,6 +118,14 @@ endef
 $(eval $(call HostBuild))
 $(eval $(call BuildPackage,libffi))
 EOF
+  # --- PKG_HASH：绝不能写占位符 x（download.pl 只认 MD5/SHA256，否则 Error 255）---
+  if [ -n "$LIBFFI_SHA256" ]; then
+    sed -i "s|^PKG_HASH_PLACEHOLDER.*|PKG_HASH:=$LIBFFI_SHA256|" "$mk"
+    echo "[diy-part2] PKG_HASH 已写入真实 sha256 (${LIBFFI_SHA256:0:12}...)"
+  else
+    sed -i '/^PKG_HASH_PLACEHOLDER$/d' "$mk"
+    echo "[diy-part2] ⚠️ 无 LIBFFI_SHA256，Makefile 不含 PKG_HASH 行"
+  fi
   echo "[diy-part2] ✅ 已写入核心 libffi Makefile: $mk"
 }
 
@@ -222,7 +230,7 @@ for OWRT in "${ROOTS[@]}"; do
   MK="$OWRT/package/libs/libffi/Makefile"
 
   # 若已存在“完整版”（含 HostBuild 且哈希非占位）则不覆盖
-  if [ -f "$MK" ] && grep -q 'HostBuild' "$MK" && ! grep -qE 'PKG_HASH:=x$' "$MK"; then
+  if [ -f "$MK" ] && grep -q 'define Package/libffi' "$MK" && grep -q 'HostBuild' "$MK"; then
     echo "[diy-part2] 核心 libffi Makefile 已完整，保留"
   else
     write_libffi_makefile "$MK"
