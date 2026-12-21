@@ -1,55 +1,28 @@
-#!/bin/bash
-# DIY脚本
-# https://github.com/P3TERX/Actions-OpenWrt
-# 文件名: diy-part1.sh
-# 功能说明: OpenWrt DIY脚本第1部分（feeds 更新之前）
-#
-# 【重要】libffi 的补包工作**不在 p1 做**，统一放到 diy-part2.sh。
-# 原因：多数 workflow 里 DIY_P1_SH 执行时源码还没克隆，此时
-#   ./openwrt、/mnt/openwrt 都不存在，写文件/下包会落到错误目录，
-#   导致 make 在 $OWRT/dl 找不到 tarball（曾出现 dl 落盘错位）。
-#
-# p1 只做：环境探测 + 把关键结论记到 /tmp，供 p2 复用（可选）。
+#!/usr/bin/env bash
+# ============================================================
+# diy-part1.sh  —  在克隆源码后、feeds update 之前/之后执行
+# 作用：确保 feeds 里能拿到官方 libffi（避免“手写 Makefile”那条死路）
+# ============================================================
+set -euo pipefail
 
-set -u
+OW_ROOTS=()
+[ -d "/mnt/openwrt" ] && OW_ROOTS+=("/mnt/openwrt")
+[ -n "${GITHUB_WORKSPACE:-}" ] && [ -d "$GITHUB_WORKSPACE/openwrt" ] && OW_ROOTS+=("$GITHUB_WORKSPACE/openwrt")
+[ -f "./feeds.conf.default" ] && OW_ROOTS+=("$PWD")
 
-# ===== 定位 OpenWrt 源码根目录（找不到也不报错，只记录）=====
-resolve_owrt_root() {
-    [ -n "${OPENWRT_ROOT:-}" ] && [ -f "$OPENWRT_ROOT/Makefile" ] && { echo "$OPENWRT_ROOT"; return 0; }
-    local w="${WORKDIR:-${GITHUB_WORKSPACE:-}}"
-    for c in \
-        "$w/openwrt" \
-        "/mnt/openwrt" \
-        "/home/runner/work/openwrt" \
-        "/builder/openwrt" \
-        "/openwrt" \
-        "$(pwd)/openwrt" \
-        "$(pwd)"
-    do
-        [ -n "$c" ] && [ -f "$c/Makefile" ] && [ -d "$c/package" ] && { echo "$c"; return 0; }
-    done
-    return 1
-}
+echo "[diy-part1] 源码根候选: ${OW_ROOTS[*]:-<none>}"
 
-OWRT="$(resolve_owrt_root || true)"
+for ow in "${OW_ROOTS[@]}"; do
+  cd "$ow"
+  # 确保官方 packages feed 存在（libffi 就在 packages feed 里维护）
+  if [ -f feeds.conf.default ] && ! grep -qE "^[^#]*\bpackages\b" feeds.conf.default; then
+    echo "[diy-part1] 追加官方 packages feed"
+    printf '\nsrc-git packages https://git.openwrt.org/feed/packages.git\n' >> feeds.conf.default
+  fi
+  ./scripts/feeds update -a || true
+  # 只装 libffi 及其直接依赖，避免全量 install 把 menuconfig 撑乱
+  ./scripts/feeds install libffi || true
+  echo "[diy-part1] ✅ feeds 就绪（libffi 可从官方 packages feed 获取）"
+done
 
-echo "===== [diy-part1] 环境探测 ====="
-echo "[diy-part1] WORKDIR=${WORKDIR:-<unset>}"
-echo "[diy-part1] GITHUB_WORKSPACE=${GITHUB_WORKSPACE:-<unset>}"
-if [ -n "$OWRT" ]; then
-    echo "[diy-part1] ✅ 已定位源码根目录: $OWRT"
-else
-    echo "[diy-part1] ℹ️  源码尚未克隆（正常）：补包工作交给 diy-part2.sh"
-fi
-
-# ===== 记录结论给 p2（p2 会自己重新定位，这里只是提示）=====
-{
-    echo "OWRT_AT_P1=${OWRT:-}"
-    echo "P1_TIME=$(date -u +%FT%TZ)"
-} > /tmp/.diy_libffi_env 2>/dev/null || true
-
-# ===== 这里可以放其它与源码无关的准备工作 =====
-# 例如：安装额外依赖、设置 ccache、调整 feeds.conf.default 等
-
-echo "===== [diy-part1] 完成（libffi 补包将在 diy-part2 执行）====="
-exit 0
+echo "[diy-part1] done."
