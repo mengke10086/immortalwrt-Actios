@@ -17,7 +17,7 @@
 set -u
 
 LIBFFI_VER="3.4.6"
-LIBFFI_SHA256="${LIBFFI_SHA256:-b0dea9c23c46614a22f54d78e890a964f86d0a3792785925999e3ed2f935a7ee}"   # libffi-3.4.6 官方 sha256；download.pl 只认 MD5/SHA256，绝不能填占位符
+LIBFFI_SHA256="${LIBFFI_SHA256:-b0dea9df23c863a7a50e825440f3ebffabd65df1497108e5d437747843895a4e}"   # libffi-3.4.6 真实 sha256（6 个源交叉验证一致）；download.pl 只认 MD5/SHA256，绝不能填占位符
 LIBFFI_SKIP_CONFIG="${LIBFFI_SKIP_CONFIG:-0}"
 
 # ---------- 定位源码根（脚本自身位置反推 + 常见路径）----------
